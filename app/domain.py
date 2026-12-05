@@ -10,11 +10,17 @@
 3. 还卡顺序按换卡序号 **从新到旧** 反向执行：每笔单生成两条反向
    还卡指令（接收方把卡还给原交出方）。开清单时会用一份持有人推演
    做可执行性校验，保证每条指令的还卡人当时确实持有该卡。
-4. 清单开出后换卡照常登记。确认时在事务内重算闭包并与清单快照
-   ``scope_key`` 比对：范围变化则落一份新清单（旧清单置 superseded），
-   本次绝不入账；范围未变才在同一事务里逐指令核对、更新整份清单涉及
-   的全部持卡人、把相关换卡单标记 refunded、清单置 confirmed。
-5. 已 confirmed 的清单重复确认只增加确认计数并回放原结果，不再次退回。
+4. 清单开出后换卡照常登记。确认时在写事务内重算闭包，并以清单快照
+   单号集合（``return_items``）与最新闭包单号集合做精确集合比对：
+   范围变化（含单号含逗号导致旧逗号指纹碰撞、或笔数相同但单号成员
+   变化）则落一份新清单（旧清单置 superseded 并记录差异），本次绝不
+   入账；只新增无关换卡时集合不变，照常确认。范围未变才在同一事务里
+   逐指令核对、更新整份清单涉及的全部持卡人、把相关换卡单标记
+   refunded、写实际还卡台账、清单置 confirmed。
+5. 已 confirmed 的清单（含旧库中被旧缺陷错退的清单）重复确认只增加
+   确认计数并回放原清单与实际台账，不再次退回；查账视图以
+   ``exchanges.refund_list_no`` 为事实重建实际退回单、还卡顺序与各卡
+   退回前后持有人，不改动后续换卡及现持人。
 """
 from __future__ import annotations
 
@@ -23,7 +29,7 @@ import sqlite3
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 from .schemas import ExchangeCreate
 
@@ -56,6 +62,27 @@ def now_str() -> str:
 
 def new_list_no() -> str:
     return "RL-" + datetime.now().strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:6].upper()
+
+
+def canonical_scope_key(order_nos: Iterable[str]) -> str:
+    """把应退单号集合编码成无歧义的范围指纹。
+
+    单号允许包含逗号等任意字符，因此绝不能用逗号拼接；规范 JSON 数组
+    （排序 + 紧凑分隔 + ensure_ascii）对任何单号集合都是单射，``v2:``
+    前缀用于与旧版逗号拼接指纹区分。
+    """
+    return "v2:" + json.dumps(
+        sorted(set(order_nos)), ensure_ascii=False, separators=(",", ":")
+    )
+
+
+def snapshot_order_nos(conn: sqlite3.Connection, list_no: str) -> list[str]:
+    """清单开出时快照里的全部单号（按批次 position 顺序）。"""
+    rows = conn.execute(
+        "SELECT order_no FROM return_items WHERE list_no=? ORDER BY position, id",
+        (list_no,),
+    ).fetchall()
+    return [r["order_no"] for r in rows]
 
 
 # ---------------------------------------------------------------------------
@@ -325,7 +352,13 @@ def build_plan(conn: sqlite3.Connection, seed_order_no: str) -> dict[str, Any]:
             }
         )
 
-    scope_key = ",".join(r["order_no"] for r in sorted(orders.values(), key=lambda r: r["seq"]))
+    # 范围指纹必须对“单号本身含逗号”安全：旧实现用 ",".join(单号)，
+    # 一旦某个单号含逗号（如 "E2,E3"），不同单号集合可能拼出同一字符串
+    # （{"E1","E2,E3"} 与 {"E1","E2","E3"} 都得到 "E1,E2,E3"），
+    # 确认时会把范围误判为“未变”，进而退了清单没列的单。
+    # 这里改用带版本前缀的规范 JSON 数组（转义无歧义）；真正的范围比对
+    # 以 return_items 快照单号集合 vs 重算闭包单号集合的【集合相等】为准。
+    scope_key = canonical_scope_key(r["order_no"] for r in orders.values())
     affected_cards = sorted({s["card_no"] for s in steps})
     return {
         "seed_order_no": seed["order_no"],
@@ -394,6 +427,170 @@ def create_return_list(conn: sqlite3.Connection, original_order_no: str) -> dict
     return get_return_list(conn, list_no)
 
 
+# ---------------------------------------------------------------------------
+# 实际退回台账与旧库错账重建（查账 / 重复确认回执共用，只读）
+# ---------------------------------------------------------------------------
+
+def _public_order(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "order_no": row["order_no"],
+        "seq": row["seq"],
+        "party_a": row["party_a"],
+        "card_a": row["card_a"],
+        "party_b": row["party_b"],
+        "card_b": row["card_b"],
+        "status": row["status"],
+        "refund_list_no": row["refund_list_no"],
+        "refunded_at": row["refunded_at"],
+    }
+
+
+def _reconstruct_actual_steps(actual_orders: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    """按“实际被本清单退回的单”重建当时的逆序还卡步骤。
+
+    ``actual_orders`` 已按 seq 降序（最新办成的单先退）；每笔单两条反向
+    指令的方向与 ``build_plan`` 完全一致。旧版确认在执行每一步前都核对过
+    现持人 == from_party，因此对已落账的错退清单，步骤上的
+    from_party/to_party 就是该步退回前/后的持卡人。
+    """
+    steps: list[dict[str, Any]] = []
+    step_no = 0
+    for order in actual_orders:
+        legs = (
+            (order["party_b"], order["card_a"], order["party_a"]),
+            (order["party_a"], order["card_b"], order["party_b"]),
+        )
+        for from_party, card_no, to_party in legs:
+            step_no += 1
+            steps.append(
+                {
+                    "step_no": step_no,
+                    "order_no": order["order_no"],
+                    "from_party": from_party,
+                    "card_no": card_no,
+                    "to_party": to_party,
+                    "holder_before": from_party,
+                    "holder_after": to_party,
+                    "instruction": f"{from_party} 把 {card_no} 还给 {to_party}",
+                    "reconstructed": True,
+                }
+            )
+    return steps
+
+
+def build_settlement(conn: sqlite3.Connection, list_no: str) -> dict[str, Any]:
+    """汇总一份清单【实际】完成的退回：实际退了哪些单、实际还卡顺序、
+    每张卡退回前后的持有人，以及与开单快照的差异（错账审计核心）。
+
+    事实来源：
+    - 实际退回单：``exchanges.refund_list_no = list_no``（无论清单快照
+      列了什么——旧逗号缺陷正是快照与实际不一致）；
+    - 实际步骤：新确认写 ``return_actual_steps`` 台账；旧库无台账时按
+      实际退单确定性重建，并标记 ``reconstructed=true``。
+
+    本函数只做 SELECT，绝不写库、绝不再次退回。
+    """
+    row = conn.execute("SELECT * FROM return_lists WHERE list_no=?", (list_no,)).fetchone()
+    if row is None:
+        raise DomainError(f"退回清单 {list_no} 不存在", 404, {"list_no": list_no})
+
+    actual_order_rows = conn.execute(
+        """
+        SELECT * FROM exchanges
+         WHERE refund_list_no = ? AND status = 'refunded'
+         ORDER BY seq DESC
+        """,
+        (list_no,),
+    ).fetchall()
+    actual_orders = [_public_order(r) for r in actual_order_rows]
+    actual_nos_exec = [r["order_no"] for r in actual_order_rows]
+    actual_set = set(actual_nos_exec)
+
+    ledger_rows = conn.execute(
+        "SELECT * FROM return_actual_steps WHERE list_no=? ORDER BY step_no",
+        (list_no,),
+    ).fetchall()
+    ledger_persisted = bool(ledger_rows)
+    if ledger_rows:
+        actual_steps = [
+            {
+                "step_no": s["step_no"],
+                "order_no": s["order_no"],
+                "from_party": s["from_party"],
+                "card_no": s["card_no"],
+                "to_party": s["to_party"],
+                "holder_before": s["holder_before"],
+                "holder_after": s["holder_after"],
+                "instruction": s["instruction"],
+                "reconstructed": False,
+            }
+            for s in ledger_rows
+        ]
+    else:
+        actual_steps = _reconstruct_actual_steps(actual_order_rows)
+
+    # 每张卡沿实际还卡序列的持有人变迁：第一步的 holder_before 即整份
+    # 退回开始前该卡持有人，最后一步的 holder_after 即退回完成后持有人。
+    transitions_by_card: dict[str, list[dict[str, Any]]] = {}
+    for s in actual_steps:
+        transitions_by_card.setdefault(s["card_no"], []).append(
+            {
+                "step_no": s["step_no"],
+                "order_no": s["order_no"],
+                "holder_before": s["holder_before"],
+                "holder_after": s["holder_after"],
+            }
+        )
+    card_holders: list[dict[str, Any]] = []
+    current_now: dict[str, str] = {}
+    for card_no in sorted(transitions_by_card):
+        trans = transitions_by_card[card_no]
+        card_row = conn.execute(
+            "SELECT current_holder FROM cards WHERE card_no=?", (card_no,)
+        ).fetchone()
+        if card_row is not None:
+            current_now[card_no] = card_row["current_holder"]
+        card_holders.append(
+            {
+                "card_no": card_no,
+                "holder_before_return": trans[0]["holder_before"],
+                "holder_after_return": trans[-1]["holder_after"],
+                "current_holder_now": current_now.get(card_no),
+                "transitions": trans,
+            }
+        )
+
+    snap_nos = snapshot_order_nos(conn, list_no)
+    snap_set = set(snap_nos)
+    discrepancy = {
+        "snapshot_order_nos": snap_nos,
+        "actual_order_nos": actual_nos_exec,
+        "snapshot_count": len(snap_set),
+        "actual_count": len(actual_set),
+        "listed_but_not_actually_refunded": sorted(snap_set - actual_set),
+        "actually_refunded_but_not_listed": sorted(actual_set - snap_set),
+        "scope_mismatch": snap_set != actual_set,
+    }
+
+    return {
+        "list_no": list_no,
+        "status": row["status"],
+        "ledger_persisted": ledger_persisted,
+        "reconstructed": not ledger_persisted,
+        "actual_order_count": len(actual_set),
+        "actual_step_count": len(actual_steps),
+        "actual_orders": actual_orders,
+        "actual_steps": actual_steps,
+        "card_holders": card_holders,
+        "current_holders_now": current_now,
+        "discrepancy": discrepancy,
+    }
+
+
+def get_settlement(conn: sqlite3.Connection, list_no: str) -> dict[str, Any]:
+    return build_settlement(conn, list_no)
+
+
 def get_return_list(conn: sqlite3.Connection, list_no: str) -> dict[str, Any]:
     row = conn.execute("SELECT * FROM return_lists WHERE list_no=?", (list_no,)).fetchone()
     if row is None:
@@ -442,6 +639,11 @@ def get_return_list(conn: sqlite3.Connection, list_no: str) -> dict[str, Any]:
             projection = json.loads(row["projection_json"])
         except json.JSONDecodeError:
             projection = {}
+
+    # 已确认（含旧库错退清单）：附加“实际退回台账/重建审计”，供详情与
+    # 重复确认回执直接列示实际单、实际顺序与退回前后持有人。
+    settlement = build_settlement(conn, list_no) if row["status"] == "confirmed" else None
+
     return {
         "list_no": row["list_no"],
         "original_order_no": row["original_order_no"],
@@ -455,10 +657,23 @@ def get_return_list(conn: sqlite3.Connection, list_no: str) -> dict[str, Any]:
         "confirm_count": row["confirm_count"],
         "created_at": row["created_at"],
         "applied_at": row["applied_at"],
+        # 开单快照口径（清单当时列了什么）
         "order_count": len(orders),
         "original_count": sum(1 for o in orders if o["kind"] == "original"),
         "implicated_count": sum(1 for o in orders if o["kind"] == "implicated"),
         "step_count": len(steps),
+        # 实际入账口径（账上真正退了什么；旧错账与快照可能不一致）
+        "actual_order_count": settlement["actual_order_count"] if settlement else 0,
+        "actual_step_count": settlement["actual_step_count"] if settlement else 0,
+        "audit_mismatch": bool(settlement and settlement["discrepancy"]["scope_mismatch"]),
+        "actual_settlement": settlement,
+        "settlement": settlement,
+        # 顶层便捷别名：详情/回执可直接读取实际退回单、实际顺序与卡级前后持有人
+        "actual_orders": settlement["actual_orders"] if settlement else [],
+        "actual_steps": settlement["actual_steps"] if settlement else [],
+        "card_holders": settlement["card_holders"] if settlement else [],
+        "settlement_discrepancy": settlement["discrepancy"] if settlement else None,
+        "reconstructed": settlement["reconstructed"] if settlement else False,
         "orders": orders,
         "steps": steps,
     }
@@ -476,7 +691,37 @@ def list_return_lists(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         ORDER BY rl.id DESC
         """
     ).fetchall()
-    return [dict(r) for r in rows]
+    result: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        # 实际退回口径以 exchanges.refund_list_no 为准；旧库错退清单的快照
+        # 笔数/步数与实际可能不一致，列表必须给出“实际退回的单数和步数”。
+        actual_rows = conn.execute(
+            """
+            SELECT order_no FROM exchanges
+             WHERE refund_list_no = ? AND status = 'refunded'
+             ORDER BY seq DESC
+            """,
+            (item["list_no"],),
+        ).fetchall()
+        actual_nos = [x["order_no"] for x in actual_rows]
+        ledger_count = conn.execute(
+            "SELECT COUNT(*) AS c FROM return_actual_steps WHERE list_no=?",
+            (item["list_no"],),
+        ).fetchone()["c"]
+        snapshot_nos = snapshot_order_nos(conn, item["list_no"])
+        item["actual_order_count"] = len(set(actual_nos))
+        item["actual_order_nos"] = actual_nos
+        item["actual_step_count"] = ledger_count if ledger_count else 2 * len(actual_nos)
+        item["snapshot_order_count"] = item["order_count"]
+        item["snapshot_step_count"] = item["step_count"]
+        # 只有已入账清单才存在“实际退回”口径；draft/superseded 尚未结算，
+        # 其实际计数为 0 属正常，不标记错账。
+        item["audit_mismatch"] = (
+            item["status"] == "confirmed" and set(snapshot_nos) != set(actual_nos)
+        )
+        result.append(item)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -488,7 +733,8 @@ def confirm_return_list(conn: sqlite3.Connection, list_no: str) -> dict[str, Any
     if row is None:
         raise DomainError(f"退回清单 {list_no} 不存在", 404, {"list_no": list_no})
 
-    # 已确认：重复确认只回放，不再次执行。
+    # 已确认（含旧库中被旧缺陷错退的清单）：重复确认只累加计数并回放
+    # 原结果与实际台账，绝不重新计算/执行退回，也不触碰后续换卡与现持人。
     if row["status"] == "confirmed":
         with transaction(conn):
             conn.execute(
@@ -501,8 +747,15 @@ def confirm_return_list(conn: sqlite3.Connection, list_no: str) -> dict[str, Any
             "confirmed": True,
             "applied": False,
             "replayed": True,
-            "message": "该退回清单此前已确认并完成入账；重复确认只回放原清单，不会重复退回。",
+            "message": "该退回清单此前已确认并完成入账；重复确认只回放原清单与实际退回台账，不会重复退回。",
             "list": detail,
+            "actual_settlement": detail.get("actual_settlement"),
+            "actual_order_count": detail.get("actual_order_count", 0),
+            "actual_step_count": detail.get("actual_step_count", 0),
+            "actual_orders": detail.get("actual_orders", []),
+            "actual_steps": detail.get("actual_steps", []),
+            "card_holders": detail.get("card_holders", []),
+            "settlement_discrepancy": detail.get("settlement_discrepancy"),
         }
 
     # 已被新清单取代：请用户确认新清单。
@@ -513,14 +766,24 @@ def confirm_return_list(conn: sqlite3.Connection, list_no: str) -> dict[str, Any
             {"list_no": list_no, "superseded_by": row["superseded_by"]},
         )
 
-    # draft：在同一写事务内重算最新闭包，消除“开单后、确认前”的并发窗口。
+    # draft：以【开单快照单号集合】为基准，在同一写事务内重算最新闭包，
+    # 做精确的集合相等比对。单号含逗号也不会再发生指纹碰撞；笔数相同但
+    # 单号成员变化同样判定为范围变化。
+    snapshot_nos = snapshot_order_nos(conn, list_no)
+    snapshot_set = set(snapshot_nos)
+
     changed_payload: dict[str, Any] | None = None
     applied = False
     with transaction(conn):
         plan = build_plan(conn, row["original_order_no"])
+        # plan["groups"] 按 seq 降序（实际还卡批次顺序）。
+        current_nos = [g["order_no"] for g in plan["groups"]]
+        current_set = set(current_nos)
 
-        if plan["scope_key"] != row["scope_key"]:
-            # 应退范围变了：给出新清单，本次不入账。
+        if current_set != snapshot_set:
+            # 应退单号有变化（无论笔数是否相同）：给出新清单，本次不入账。
+            added = sorted(current_set - snapshot_set)
+            removed = sorted(snapshot_set - current_set)
             new_no = new_list_no()
             _insert_list_rows(conn, new_no, plan, derived_from=list_no)
             conn.execute(
@@ -540,13 +803,25 @@ def confirm_return_list(conn: sqlite3.Connection, list_no: str) -> dict[str, Any
                 "replayed": False,
                 "old_list_no": list_no,
                 "new_list_no": new_no,
+                "scope_change": {
+                    "snapshot_order_nos": snapshot_nos,
+                    "current_order_nos": current_nos,
+                    "snapshot_count": len(snapshot_set),
+                    "current_count": len(current_set),
+                    "same_count": len(snapshot_set) == len(current_set),
+                    "added_order_nos": added,
+                    "removed_order_nos": removed,
+                },
                 "message": (
-                    "确认时重新核对发现应退范围已变化（开单后有换卡波及本清单的卡），"
-                    "已按最新范围生成新退回清单；本次未做任何退回入账，请确认新清单。"
+                    "确认时重新核对发现应退单号范围已变化"
+                    "（开单后有另办退回/新换卡波及本清单的卡，或带逗号单号触发了旧指纹误判）："
+                    "已按最新应退单号生成新退回清单；本次未做任何退回入账，请确认新清单。"
                 ),
             }
         else:
-            # 范围未变：按计划逐步核对现持有人并更新，整份清单一次提交。
+            # 范围（单号集合）未变：按计划逐步核对现持有人并更新，整份清单
+            # 一次提交；同时把每步实际执行的退回前/后持有人写入台账。
+            executed_ledger: list[tuple[dict[str, Any], str]] = []
             for step in plan["steps"]:
                 card_row = conn.execute(
                     "SELECT current_holder FROM cards WHERE card_no=?", (step["card_no"],)
@@ -564,12 +839,14 @@ def confirm_return_list(conn: sqlite3.Connection, list_no: str) -> dict[str, Any
                             "actual_holder": card_row["current_holder"],
                         },
                     )
+                holder_before = card_row["current_holder"]
                 conn.execute(
                     "UPDATE cards SET current_holder=? WHERE card_no=?",
                     (step["to_party"], step["card_no"]),
                 )
+                executed_ledger.append((step, holder_before))
 
-            order_nos = [g["order_no"] for g in plan["groups"]]
+            order_nos = current_nos
             placeholders = ",".join("?" for _ in order_nos)
             conn.execute(
                 f"""
@@ -577,10 +854,30 @@ def confirm_return_list(conn: sqlite3.Connection, list_no: str) -> dict[str, Any
                    SET status = 'refunded',
                        refund_list_no = ?,
                        refunded_at = ?
-                 WHERE order_no IN ({placeholders})
+                 WHERE order_no IN ({placeholders}) AND status = 'posted'
                 """,
                 [list_no, now_str(), *order_nos],
             )
+            for step, holder_before in executed_ledger:
+                conn.execute(
+                    """
+                    INSERT INTO return_actual_steps
+                        (list_no, step_no, order_no, from_party, card_no, to_party,
+                         holder_before, holder_after, instruction)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        list_no,
+                        step["step_no"],
+                        step["order_no"],
+                        step["from_party"],
+                        step["card_no"],
+                        step["to_party"],
+                        holder_before,
+                        step["to_party"],
+                        step["instruction"],
+                    ),
+                )
             conn.execute(
                 """
                 UPDATE return_lists
@@ -605,4 +902,11 @@ def confirm_return_list(conn: sqlite3.Connection, list_no: str) -> dict[str, Any
         "replayed": False,
         "message": "退回清单已确认：整份清单涉及的持卡人已在一次事务中更新，清单内换卡单均已标记为已退。",
         "list": detail,
+        "actual_settlement": detail.get("actual_settlement"),
+        "actual_order_count": detail.get("actual_order_count", 0),
+        "actual_step_count": detail.get("actual_step_count", 0),
+        "actual_orders": detail.get("actual_orders", []),
+        "actual_steps": detail.get("actual_steps", []),
+        "card_holders": detail.get("card_holders", []),
+        "settlement_discrepancy": detail.get("settlement_discrepancy"),
     }

@@ -1,0 +1,35 @@
+L_BAD = RL-20261205220307-8D51D3
+  开单快照 scope_key = 'OLD-E1,OLD-E2,OLD-E3'
+  快照清单单 = ['OLD-E2,OLD-E3', 'OLD-E1']
+  快照步数 = 4
+L_COMMA = RL-20261205220307-9B43E6 scope = ['OLD-E2,OLD-E3']
+  另办退回确认 applied = True status = ('refunded', 'RL-20261205220307-9B43E6')
+
+=== 基线确认旧清单结果 ===
+scope_changed = False applied = True replayed = False
+message = 退回清单已确认：整份清单涉及的持卡人已在一次事务中更新，清单内换卡单均已标记为已退。
+
+=== 错账核对（直接查库）===
+{'order_no': 'OLD-E1', 'seq': 1, 'status': 'refunded', 'refund_list_no': 'RL-20261205220307-8D51D3'}
+{'order_no': 'OLD-E2,OLD-E3', 'seq': 2, 'status': 'refunded', 'refund_list_no': 'RL-20261205220307-9B43E6'}
+{'order_no': 'OLD-E2', 'seq': 3, 'status': 'refunded', 'refund_list_no': 'RL-20261205220307-8D51D3'}
+{'order_no': 'OLD-E3', 'seq': 4, 'status': 'refunded', 'refund_list_no': 'RL-20261205220307-8D51D3'}
+{'order_no': 'OLD-AFTER1', 'seq': 5, 'status': 'posted', 'refund_list_no': None}
+{'order_no': 'OLD-AFTER2', 'seq': 6, 'status': 'posted', 'refund_list_no': None}
+
+cards current:
+{'card_no': 'OLD-K1', 'initial_holder': '甲', 'current_holder': '己'}
+{'card_no': 'OLD-K2', 'initial_holder': '乙', 'current_holder': '乙'}
+{'card_no': 'OLD-K3', 'initial_holder': '丙', 'current_holder': '丙'}
+{'card_no': 'OLD-K4', 'initial_holder': '丁', 'current_holder': '丁'}
+{'card_no': 'OLD-K5', 'initial_holder': '戊', 'current_holder': '甲'}
+{'card_no': 'OLD-K6', 'initial_holder': '己', 'current_holder': '戊'}
+
+return_lists:
+{'list_no': 'RL-20261205220307-8D51D3', 'original_order_no': 'OLD-E1', 'status': 'confirmed', 'scope_key': 'OLD-E1,OLD-E2,OLD-E3', 'confirm_count': 1}
+{'list_no': 'RL-20261205220307-9B43E6', 'original_order_no': 'OLD-E2,OLD-E3', 'status': 'confirmed', 'scope_key': 'OLD-E2,OLD-E3', 'confirm_count': 1}
+
+L_BAD snapshot items: ['OLD-E2,OLD-E3', 'OLD-E1']
+L_BAD actual refunded by exchanges: ['OLD-E3', 'OLD-E2', 'OLD-E1']
+
+LEGACY DB WRITTEN: /tmp/repro/legacy_bug_proof.db

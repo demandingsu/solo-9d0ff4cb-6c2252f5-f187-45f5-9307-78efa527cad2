@@ -1,0 +1,71 @@
+================================================================================
+1) GET /return-lists —— 列表摘要（快照口径 vs 实际退回口径）
+================================================================================
+  RL-20261205214911-8755E0  status=confirmed 原单=OLD-E2,OLD-E3
+    快照: 1 单 / 2 步 | 实际: 1 单 / 2 步 | audit_mismatch=False | confirm_count=1
+    实际退单(执行序): ['OLD-E2,OLD-E3']
+  RL-20261205214911-A02BE4  status=confirmed 原单=OLD-E1
+    快照: 2 单 / 4 步 | 实际: 3 单 / 6 步 | audit_mismatch=True | confirm_count=1
+    实际退单(执行序): ['OLD-E3', 'OLD-E2', 'OLD-E1']
+
+选定旧库错退清单：RL-20261205214911-A02BE4
+
+================================================================================
+2) GET 清单详情 —— 开单快照（当时清单列的内容）
+================================================================================
+  批次1 [受牵连单] OLD-E2,OLD-E3
+      第1步  丙 把 OLD-K1 还给 乙
+      第2步  乙 把 OLD-K3 还给 丙
+  批次2 [原单] OLD-E1
+      第3步  乙 把 OLD-K1 还给 甲
+      第4步  甲 把 OLD-K2 还给 乙
+
+================================================================================
+3) 详情内 actual_settlement —— 账上【实际】退回的单 / 当时还卡顺序 / 前后持有人
+================================================================================
+  reconstructed=True ledger_persisted=False
+  实际退回单: ['OLD-E3', 'OLD-E2', 'OLD-E1']
+    第 1步 [OLD-E3] 丁 把 OLD-K1 还给 丙   (退回前持有人=丁, 退回后=丙)
+    第 2步 [OLD-E3] 丙 把 OLD-K4 还给 丁   (退回前持有人=丙, 退回后=丁)
+    第 3步 [OLD-E2] 丙 把 OLD-K1 还给 乙   (退回前持有人=丙, 退回后=乙)
+    第 4步 [OLD-E2] 乙 把 OLD-K3 还给 丙   (退回前持有人=乙, 退回后=丙)
+    第 5步 [OLD-E1] 乙 把 OLD-K1 还给 甲   (退回前持有人=乙, 退回后=甲)
+    第 6步 [OLD-E1] 甲 把 OLD-K2 还给 乙   (退回前持有人=甲, 退回后=乙)
+  各卡退回前后持有人：
+    OLD-K1: 退回前=丁  退回后=甲  当前(含后续换卡)=己
+    OLD-K2: 退回前=甲  退回后=乙  当前(含后续换卡)=乙
+    OLD-K3: 退回前=乙  退回后=丙  当前(含后续换卡)=丙
+    OLD-K4: 退回前=丙  退回后=丁  当前(含后续换卡)=丁
+  差异审计: {"snapshot_order_nos": ["OLD-E2,OLD-E3", "OLD-E1"], "actual_order_nos": ["OLD-E3", "OLD-E2", "OLD-E1"], "snapshot_count": 2, "actual_count": 3, "listed_but_not_actually_refunded": ["OLD-E2,OLD-E3"], "actually_refunded_but_not_listed": ["OLD-E2", "OLD-E3"], "scope_mismatch": true}
+
+================================================================================
+4) POST confirm 同一旧错退清单（重复确认/重发回执）
+================================================================================
+  HTTP 200  scope_changed=False confirmed=True applied=False replayed=True
+  message: 该退回清单此前已确认并完成入账；重复确认只回放原清单与实际退回台账，不会重复退回。
+  回执实际口径: 3 单 / 6 步; 顺序=[('OLD-E3', '丁', '丙'), ('OLD-E3', '丙', '丁'), ('OLD-E2', '丙', '乙'), ('OLD-E2', '乙', '丙'), ('OLD-E1', '乙', '甲'), ('OLD-E1', '甲', '乙')]
+  回执内 list.confirm_count = 2
+
+5) GET /return-lists/{no}/settlement -> HTTP 200, 实际 3 单 6 步
+
+================================================================================
+6) 查账+重发后账本行核对
+================================================================================
+  /exchanges 全量零变化: True
+  /cards     全量零变化: True
+  OLD-E1         status=refunded refund_list_no=RL-20261205214911-A02BE4
+  OLD-E2,OLD-E3  status=refunded refund_list_no=RL-20261205214911-8755E0
+  OLD-E2         status=refunded refund_list_no=RL-20261205214911-A02BE4
+  OLD-E3         status=refunded refund_list_no=RL-20261205214911-A02BE4
+  OLD-AFTER1     status=posted   refund_list_no=None
+  OLD-AFTER2     status=posted   refund_list_no=None
+  card OLD-K1    initial=甲 current=己
+  card OLD-K2    initial=乙 current=乙
+  card OLD-K3    initial=丙 current=丙
+  card OLD-K4    initial=丁 current=丁
+  card OLD-K5    initial=戊 current=甲
+  card OLD-K6    initial=己 current=戊
+
+7) GET /docs -> 200, Swagger UI in page: True, title-ok: True
+
+WALKTHROUGH DONE

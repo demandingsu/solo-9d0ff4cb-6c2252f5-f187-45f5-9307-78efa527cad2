@@ -88,6 +88,26 @@ CREATE TABLE IF NOT EXISTS return_steps (
     instruction TEXT NOT NULL,
     UNIQUE (list_no, step_no)
 );
+
+-- 确认入账时“实际执行”的还卡步骤台账：逐步骤记录该卡退回前/后的持有人。
+-- 旧库没有这张表时由 init_db 幂等补建；旧的错退清单则由业务层依据
+-- exchanges.refund_list_no 与换卡单内容重建审计视图（reconstructed=true）。
+CREATE TABLE IF NOT EXISTS return_actual_steps (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    list_no        TEXT NOT NULL REFERENCES return_lists(list_no),
+    step_no        INTEGER NOT NULL,
+    order_no       TEXT NOT NULL,
+    from_party     TEXT NOT NULL,
+    card_no        TEXT NOT NULL,
+    to_party       TEXT NOT NULL,
+    holder_before  TEXT NOT NULL,
+    holder_after   TEXT NOT NULL,
+    instruction    TEXT NOT NULL,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (list_no, step_no)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ras_list_no ON return_actual_steps(list_no);
 """
 
 

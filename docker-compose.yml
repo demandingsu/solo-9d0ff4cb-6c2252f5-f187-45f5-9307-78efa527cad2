@@ -6,10 +6,14 @@ services:
     ports:
       - "8000:8000"
     environment:
-      # SQLite 数据库文件落在命名卷中，容器重建数据不丢
+      # SQLite 数据库文件即宿主机 ./data/cards.db —— “直接用原 SQLite 库启动”：
+      # 升级后的代码启动时只做幂等建表/补表（return_actual_steps），绝不删库。
+      # 仓库随附 data/cards.db 是旧版本留下的错账库（含带逗号单号的错退清单），
+      # 启动后即可在 /docs 查账；想从空库演示可：rm -f data/cards.db data/cards.db-*
       DB_PATH: /data/cards.db
     volumes:
-      - carddata:/data
+      # 直接挂载宿主机 data 目录，原库 /workspace/data/cards.db 原样进入容器。
+      - ./data:/data
     restart: unless-stopped
     healthcheck:
       test:
@@ -21,7 +25,3 @@ services:
       timeout: 3s
       retries: 12
       start_period: 8s
-
-volumes:
-  carddata:
-    name: card-return-data

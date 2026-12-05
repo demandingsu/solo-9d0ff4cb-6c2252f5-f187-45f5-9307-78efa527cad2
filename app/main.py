@@ -32,10 +32,14 @@ app = FastAPI(
         "登记卡号与初始持有人；登记“两人各出一张卡”的换卡单并按双方现持卡号核对入账。"
         "凭原单号生成退回清单：前向闭包拉入之后办成且未退的牵连换卡单，"
         "按从新到旧、可实际还卡的顺序给出“谁把哪张卡还给谁”。"
-        "确认时重算范围：变化则出新清单且本次不入账；无关新换卡不影响确认。"
-        "确认在一个事务内更新整份清单的持卡人，重复确认幂等。"
+        "确认时以【快照单号集合】与最新闭包做精确比对（单号含逗号也不会误判；"
+        "笔数相同但单号变化同样出新清单）：变化则出新清单且本次不入账；"
+        "只新增无关换卡不影响确认。确认在一个事务内更新整份清单的持卡人并写入"
+        "实际还卡台账；重复确认只回放实际退回台账，不再次退回。"
+        "旧库中已错退的清单可通过列表实际计数、详情与 /settlement 审计查看"
+        "实际退回单、当时还卡顺序及各卡退回前后持有人。"
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -135,12 +139,18 @@ def get_return_lists(conn=Depends(get_conn)) -> list[dict[str, Any]]:
     return domain.list_return_lists(conn)
 
 
-@app.get("/return-lists/{list_no}", tags=["退回清单"], summary="查看退回清单完整内容")
+@app.get("/return-lists/{list_no}", tags=["退回清单"], summary="查看退回清单完整内容（快照 + 实际退回审计）")
 def get_return_list(list_no: str, conn=Depends(get_conn)) -> dict[str, Any]:
     return domain.get_return_list(conn, list_no)
 
 
+@app.get("/return-lists/{list_no}/settlement", tags=["退回清单"],
+         summary="查账（只读）：实际退回的单、当时还卡顺序、各卡退回前后持有人")
+def get_return_list_settlement(list_no: str, conn=Depends(get_conn)) -> dict[str, Any]:
+    return domain.get_settlement(conn, list_no)
+
+
 @app.post("/return-lists/{list_no}/confirm", tags=["退回清单"],
-          summary="确认清单：范围变了则返回新清单且不入账；未变则原子退回，重复确认幂等")
+          summary="确认清单：单号集合变化则返回新清单且不入账；未变则原子退回，重复确认幂等回放")
 def confirm_return_list(list_no: str, conn=Depends(get_conn)) -> dict[str, Any]:
     return domain.confirm_return_list(conn, list_no)
